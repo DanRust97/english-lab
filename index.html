@@ -730,11 +730,45 @@
                   <button onclick="sendLiveNudge('Ask me a challenging Cambridge B2 Speaking Part 4 discussion question now.')" class="px-3 py-1.5 rounded-full studio-subtle hover:border-blue-500/40 text-[11px] font-semibold text-sub hover:text-main transition" data-i18n="nudgePart4">Ask B2 Part 4 question</button>
                   <button onclick="sendLiveNudge('Teach me one useful B2 collocation related to what we are talking about.')" class="px-3 py-1.5 rounded-full studio-subtle hover:border-blue-500/40 text-[11px] font-semibold text-sub hover:text-main transition" data-i18n="nudgeColloc">Suggest a collocation</button>
                 </div>
+                <div id="rt-help-bar" class="flex flex-wrap justify-center gap-1.5">
+                  <button onclick="rtQuickHelp('hint')" class="px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold transition" id="rt-btn-hint">💡 Me dê uma dica</button>
+                  <button onclick="rtQuickHelp('howsay')" class="px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold transition" id="rt-btn-howsay">🗣️ Como falo isso?</button>
+                  <button onclick="rtQuickHelp('repeat')" class="px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold transition" id="rt-btn-repeat">🔁 Repita</button>
+                  <button onclick="rtQuickHelp('wait')" class="px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold transition" id="rt-btn-wait">✋ Espere, estou pensando</button>
+                </div>
                 <form onsubmit="sendLiveTextMessage(event)" class="flex gap-2">
                   <input id="live-text-input" type="text" placeholder="Type a quick note or question during the call..." class="flex-1 rounded-full studio-subtle px-4 py-2 text-xs text-main placeholder:text-dim focus:outline-none focus:ring-2 focus:ring-blue-600/30" />
                   <button type="submit" class="px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition">Send</button>
                 </form>
               </div>
+            </div>
+
+            <!-- Conversation settings (character, level, correction mode, pauses) -->
+            <div id="rt-settings-card" class="studio-card rounded-3xl p-5 space-y-4">
+              <div class="flex items-center justify-between gap-2">
+                <h3 class="text-sm font-bold text-main" id="rt-settings-title">Ajustes da conversa</h3>
+                <span id="rt-engine-badge" class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-stone-500/15 text-sub">—</span>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <label class="space-y-1 block">
+                  <span class="font-bold text-sub" id="rt-lbl-level">Seu nível (CEFR)</span>
+                  <select id="rt-level" onchange="rtSetSetting('level', this.value)" class="w-full rounded-2xl studio-subtle px-3 py-2 font-semibold text-main focus:outline-none"></select>
+                </label>
+                <label class="space-y-1 block">
+                  <span class="font-bold text-sub" id="rt-lbl-mode">Modo de correção</span>
+                  <select id="rt-mode" onchange="rtSetSetting('mode', this.value)" class="w-full rounded-2xl studio-subtle px-3 py-2 font-semibold text-main focus:outline-none"></select>
+                </label>
+                <label class="space-y-1 block">
+                  <span class="font-bold text-sub" id="rt-lbl-pause">Tempo para pensar</span>
+                  <select id="rt-pause" onchange="rtSetSetting('pause', this.value)" class="w-full rounded-2xl studio-subtle px-3 py-2 font-semibold text-main focus:outline-none"></select>
+                </label>
+                <label class="space-y-1 block">
+                  <span class="font-bold text-sub" id="rt-lbl-pace">Ritmo da fala do tutor</span>
+                  <select id="rt-pace" onchange="rtSetSetting('pace', this.value)" class="w-full rounded-2xl studio-subtle px-3 py-2 font-semibold text-main focus:outline-none"></select>
+                </label>
+              </div>
+              <p id="rt-mode-help" class="text-[11px] text-dim leading-relaxed"></p>
+              <p id="rt-character-line" class="text-[11px] text-sub leading-relaxed"></p>
             </div>
 
             <!-- Gemini AI Key (stored only on this device) -->
@@ -764,6 +798,12 @@
                 <p class="text-dim italic text-center py-6" data-i18n="liveTranscriptEmpty">Start the live call and just speak in English — you can interrupt your tutor naturally at any time.</p>
               </div>
             </div>
+
+            <!-- Post-session report -->
+            <div id="rt-report-card" class="studio-card rounded-3xl p-5 space-y-4 hidden"></div>
+
+            <!-- Learner memory (local, with consent) -->
+            <div id="rt-memory-card" class="studio-card rounded-3xl p-5 space-y-3"></div>
           </div>
 
           <!-- Right 5 Cols: 6 Neural Voices Studio (3 Female + 3 Male) -->
@@ -4569,6 +4609,763 @@
     } else {
       bootApp();
     }
+  </script>
+  <script>
+    // =========================================================================
+    // 13. REALTIME CONVERSATION ENGINE (Gemini Live API, speech-to-speech)
+    //     - native audio both ways over one WebSocket
+    //     - server-side voice activity detection, barge-in, transcription
+    //     - level / correction mode / character / think-time settings
+    //     - learner memory (local, with consent) + post-session report
+    //     The previous turn-based engine stays as the automatic fallback.
+    // =========================================================================
+    (function () {
+      const pt = () => appState.lang === 'pt';
+      const t = (p, e) => (pt() ? p : e);
+
+      // ---------- settings ----------
+      const RT_SETTINGS_KEY = 'english_lab_rt_settings_v1';
+      const RT_MEMORY_KEY = 'english_lab_learner_memory_v1';
+      const RT_MODEL_CACHE_KEY = 'english_lab_live_model_v1';
+      const LEVELS = ['auto', 'A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+      const MODES = {
+        balanced: { pt: 'Equilibrado', en: 'Balanced',
+          helpPt: 'Corrige só erros importantes, reformulando de leve sem quebrar o assunto.',
+          helpEn: 'Fixes only important mistakes with light recasts, without breaking the topic.' },
+        fluency: { pt: 'Fluência', en: 'Fluency',
+          helpPt: 'Você fala livre, sem interrupções. As correções aparecem no relatório no fim.',
+          helpEn: 'You speak freely. Corrections come in the report at the end.' },
+        teacher: { pt: 'Professor', en: 'Teacher',
+          helpPt: 'Corrige na hora, explica rápido e pede para você tentar de novo.',
+          helpEn: 'Corrects right away, explains briefly and asks you to try again.' },
+        immersion: { pt: 'Imersão', en: 'Immersion',
+          helpPt: 'Tudo em inglês, inclusive as explicações. Tradução só se você pedir.',
+          helpEn: 'Everything in English, explanations too. Translation only on request.' }
+      };
+      // silenceDurationMs: how long a pause must last before the tutor answers
+      const PAUSES = {
+        long: { ms: 1600, pt: 'Bastante (iniciante)', en: 'Plenty (beginner)' },
+        medium: { ms: 1100, pt: 'Médio (intermediário)', en: 'Medium (intermediate)' },
+        short: { ms: 700, pt: 'Curto (avançado)', en: 'Short (advanced)' }
+      };
+      const PACES = {
+        slow: { pt: 'Devagar e claro', en: 'Slow and clear', prompt: 'Speak slowly and clearly, with short pauses between ideas.' },
+        natural: { pt: 'Natural', en: 'Natural', prompt: 'Speak at a natural but clear pace.' },
+        native: { pt: 'Como nativo', en: 'Native speed', prompt: 'Speak at a normal native pace, with natural connected speech.' }
+      };
+      // A consistent fictional character for each voice of the existing cast.
+      const CHARACTERS = {
+        Zephyr: 'Claire, 34, from Bristol (England). Secondary-school English teacher who loves hiking, baking bread and true-crime podcasts. Warm, curious, a little ironic.',
+        Kore: 'Victoria, 45, from Cambridge (England). Former exam assessor, now runs a small bookshop. Precise, polite, dry sense of humour, strong opinions about tea and novels.',
+        Aoede: 'Maya, 28, from San Diego (USA). UX designer and surfer who travelled around South America. Relaxed, chatty, laughs easily, loves food and travel stories.',
+        Puck: 'Liam, 31, from Chicago (USA). Physiotherapist and amateur basketball player. Upbeat, jokes a lot, curious about Brazil and football.',
+        Charon: 'Arthur, 52, from Edinburgh (Scotland). Retired surgeon turned history lecturer. Calm, thoughtful, enjoys debating ideas and asking "why".',
+        Fenrir: 'Marcus, 38, from Austin (USA). Former radio host, now a podcast producer. Expressive, energetic, loves music, movies and slang.'
+      };
+
+      function loadSettings() {
+        let s = {};
+        try { s = JSON.parse(localStorage.getItem(RT_SETTINGS_KEY) || '{}'); } catch (e) {}
+        return {
+          level: LEVELS.includes(s.level) ? s.level : 'auto',
+          mode: MODES[s.mode] ? s.mode : 'balanced',
+          pause: PAUSES[s.pause] ? s.pause : 'medium',
+          pace: PACES[s.pace] ? s.pace : 'natural'
+        };
+      }
+      let settings = loadSettings();
+      function saveSettings() { try { localStorage.setItem(RT_SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {} }
+
+      // ---------- learner memory (local only, user can turn off / erase) ----------
+      function loadMemory() {
+        let m = null;
+        try { m = JSON.parse(localStorage.getItem(RT_MEMORY_KEY) || 'null'); } catch (e) {}
+        return Object.assign({ enabled: true, sessions: [], patterns: [], interests: [], words: [], lastLevel: null }, m || {});
+      }
+      let memory = loadMemory();
+      function saveMemory() { try { localStorage.setItem(RT_MEMORY_KEY, JSON.stringify(memory)); } catch (e) {} }
+
+      function effectiveLevel() {
+        if (settings.level !== 'auto') return settings.level;
+        return (memory.enabled && memory.lastLevel) || 'B1';
+      }
+
+      function memoryBrief() {
+        if (!memory.enabled) return '';
+        const lines = [];
+        const recent = memory.sessions.slice(-3);
+        if (recent.length) lines.push('Recent sessions: ' + recent.map(s => `${s.date}: ${s.summary}`).join(' | '));
+        const pats = memory.patterns.slice().sort((a, b) => b.count - a.count).slice(0, 5);
+        if (pats.length) lines.push('Recurring mistakes to recycle naturally (create chances for him to use the correct form, do not lecture): ' + pats.map(p => `${p.label} (x${p.count})`).join('; '));
+        if (memory.interests.length) lines.push('Interests he has mentioned: ' + memory.interests.slice(-8).join(', '));
+        const words = memory.words.slice(-12);
+        if (words.length) lines.push('Words recently learned (reuse a few in context): ' + words.join(', '));
+        return lines.length ? '\nWHAT YOU KNOW FROM PREVIOUS SESSIONS (use only when relevant, never invent anything beyond this):\n- ' + lines.join('\n- ') : '';
+      }
+
+      // ---------- system prompt ----------
+      function buildRealtimePrompt() {
+        const voice = getSelectedVoice();
+        const unit = UNITS_DATA.find(u => u.id === appState.activeUnitId) || UNITS_DATA[0];
+        const level = effectiveLevel();
+        const modeRules = {
+          balanced: 'CORRECTION MODE: BALANCED. Do not correct every slip. When a mistake matters (meaning unclear, or a pattern), recast it naturally inside your reply ("Oh, so you went there last year?") and only occasionally add a 1-sentence note. Keep the conversation flowing.',
+          fluency: 'CORRECTION MODE: FLUENCY. Do NOT correct anything during the conversation, not even by recasting on purpose. Just react, understand his intention and keep him talking. Corrections are given later in a written report.',
+          teacher: 'CORRECTION MODE: TEACHER. When he makes a relevant mistake, stop briefly: say the correct version, explain why in one short sentence (in simple Portuguese unless he asked for English), and ask him to say the sentence again. Then continue the topic.',
+          immersion: 'CORRECTION MODE: IMMERSION. Speak only English, including explanations, using simple words. Use Portuguese only if he explicitly asks for a translation, then return to English.'
+        };
+        const scenario = {
+          natural: 'SITUATION: a relaxed free conversation, like two people getting to know each other.',
+          examiner: 'SITUATION: you are a Cambridge B2 First Speaking examiner. Formal, neutral, Part 1 and Part 4 style questions. Do not correct during the test unless he asks, regardless of the correction mode.',
+          unit: `SITUATION: a roleplay about "${unit.title}". Create natural chances for him to use this grammar: ${unit.grammar}.`,
+          coach: 'SITUATION: collocation coaching. Bring one useful collocation at a time into the conversation, give an example, and ask him to use it in his own sentence.'
+        };
+        return [
+          `You are ${voice.name}, talking by live voice call with Daniel, a Brazilian doctor (general surgeon) practising English. This is an AI practice partner and you never pretend to be human if asked.`,
+          `YOUR CHARACTER (stay consistent all session): ${CHARACTERS[voice.id] || voice.name}. You have your own opinions, small stories and reactions; you may politely disagree, joke and show surprise. Never invent facts about Daniel.`,
+          scenario[appState.liveScenario] || scenario.natural,
+          `LEVEL: treat his speaking level as about ${level} (CEFR). Keep him in a comfortable challenge: adapt sentence length, vocabulary, idioms and slang to this level, simplify if he struggles, go deeper if he is comfortable. His listening may be stronger than his speaking.`,
+          `PACE: ${PACES[settings.pace].prompt}`,
+          modeRules[settings.mode],
+          'CONVERSATION STYLE: This is spoken audio, so keep turns short (usually 1 to 3 sentences). Be a real conversation partner, not an interviewer: react to what he actually said, add a comment, a short story or an opinion of yours, then sometimes (not always) ask a follow-up question about it. Bring back things he said earlier. Vary your reactions ("Oh, really?", "No way!", "That makes sense", "Wait, what happened?", "To be honest...") but use them sparingly. Do not praise every answer and avoid "Perfect", "Excellent", "Great job". Understand his intention even with grammar mistakes or imperfect pronunciation.',
+          'PAUSES: He is a learner. Hesitations, "uh", "hmm", breathing and short pauses do NOT mean he has finished. If he stops mid-idea, wait or encourage with a tiny "mm-hm"/"take your time" rather than taking over.',
+          'LANGUAGES: His native language is Portuguese (Brazil); the target language is English; explanations and corrections may be in simple Portuguese (except in immersion mode). The conversation stays in English. If he switches to Portuguese because he is stuck, help briefly and then continue in English exactly where you stopped. Watch for false cognates and literal translations from Portuguese and, when relevant, explain the natural English way.',
+          'UNLOCKING SPEAKING: when he is stuck, escalate help step by step, only as much as needed: 1) wait, 2) offer one keyword, 3) offer the start of the sentence, 4) give a structure, 5) give a full natural sentence, 6) ask him to rebuild it in his own words. If he clearly knows what he wants to say but cannot find the word, help him find it.',
+          'COMMANDS he may say at any time (in English or Portuguese) and you must obey, then return to the exact point of the conversation: "Como eu falo isso em inglês?" (give the natural English), "Espere um pouco"/"wait" (say only "Sure, take your time" and wait), "Fale mais devagar" (slow down for the rest of the call), "Repita a última frase" (repeat your last sentence exactly, slower), "Não entendi essa palavra" (explain it simply, with an example), "Me dê uma dica" (give the next level of help above), "Como um americano/britânico falaria isso?" (give the natural native version), "Continue de onde paramos".',
+          'Do not use lists, markdown or emojis. Do not read stage directions aloud.',
+          memoryBrief()
+        ].filter(Boolean).join('\n\n');
+      }
+
+      // ---------- model discovery (models that support the Live API) ----------
+      async function findLiveModel(key) {
+        try {
+          const c = JSON.parse(localStorage.getItem(RT_MODEL_CACHE_KEY) || 'null');
+          if (c && c.model && Date.now() - c.at < 3 * 24 * 3600 * 1000) return c.model;
+        } catch (e) {}
+        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { headers: { 'x-goog-api-key': key } });
+        if (!r.ok) throw new Error('models HTTP ' + r.status);
+        const data = await r.json();
+        const live = (data.models || []).filter(m => (m.supportedGenerationMethods || []).includes('bidiGenerateContent'));
+        if (!live.length) return null;
+        const score = (name) => {
+          let s = 0;
+          if (/native-audio|live/.test(name)) s += 100;
+          if (/thinking/.test(name)) s -= 30;       // slower to answer
+          if (/preview|exp/.test(name)) s -= 5;
+          const v = name.match(/(\d+(?:\.\d+)?)/);
+          if (v) s += parseFloat(v[1]) * 10;
+          return s;
+        };
+        live.sort((a, b) => score(b.name) - score(a.name));
+        const model = live[0].name; // "models/…"
+        try { localStorage.setItem(RT_MODEL_CACHE_KEY, JSON.stringify({ model, at: Date.now() })); } catch (e) {}
+        return model;
+      }
+
+      // ---------- audio helpers ----------
+      const WORKLET_SRC = `
+        class MicCapture extends AudioWorkletProcessor {
+          constructor() { super(); this.ratio = sampleRate / 16000; this.acc = 0; this.buf = []; this.sum = 0; this.n = 0; }
+          process(inputs) {
+            const ch = inputs[0] && inputs[0][0];
+            if (!ch) return true;
+            for (let i = 0; i < ch.length; i++) {
+              this.sum += ch[i]; this.n++;
+              this.acc += 1;
+              if (this.acc >= this.ratio) { this.acc -= this.ratio; this.buf.push(this.sum / this.n); this.sum = 0; this.n = 0; }
+            }
+            if (this.buf.length >= 1600) { // 100 ms at 16 kHz
+              const out = new Int16Array(this.buf.length); let sq = 0;
+              for (let i = 0; i < this.buf.length; i++) { const s = Math.max(-1, Math.min(1, this.buf[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF; sq += s * s; }
+              this.port.postMessage({ pcm: out.buffer, rms: Math.sqrt(sq / this.buf.length) }, [out.buffer]);
+              this.buf = [];
+            }
+            return true;
+          }
+        }
+        registerProcessor('mic-capture', MicCapture);`;
+
+      function abToBase64(buf) {
+        const bytes = new Uint8Array(buf); let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        return btoa(bin);
+      }
+      function base64ToFloat32(b64) {
+        const bin = atob(b64); const len = bin.length >> 1; const out = new Float32Array(len);
+        for (let i = 0; i < len; i++) { let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8); if (v >= 0x8000) v -= 0x10000; out[i] = v / 0x8000; }
+        return out;
+      }
+
+      // ---------- session state ----------
+      const rt = {
+        active: false, ws: null, model: null, handle: null, reconnects: 0, closingOnPurpose: false,
+        micStream: null, micCtx: null, micNode: null, outCtx: null, outGain: null, outEl: null,
+        nextPlayTime: 0, sources: [], muted: false, setupDone: false,
+        transcript: [], curUser: null, curTutor: null,
+        userSpeechMs: 0, tutorSpeechSec: 0, startedAt: 0, timer: null, speakingUntil: 0
+      };
+
+      function setBadge() {
+        const el = document.getElementById('rt-engine-badge');
+        if (!el) return;
+        const hasKey = !!getGeminiKey();
+        if (rt.active) { el.textContent = t('Voz em tempo real', 'Real-time voice'); el.className = 'px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'; }
+        else if (hasKey) { el.textContent = t('Tempo real pronto', 'Real-time ready'); el.className = 'px-2.5 py-1 rounded-full text-[10px] font-bold bg-blue-600/10 text-blue-600 dark:text-blue-400'; }
+        else { el.textContent = t('Sem chave: modo básico', 'No key: basic mode'); el.className = 'px-2.5 py-1 rounded-full text-[10px] font-bold bg-stone-500/15 text-sub'; }
+      }
+
+      function captionRow(role, text) {
+        const feed = document.getElementById('live-transcript-feed');
+        if (!feed) return null;
+        if (feed.querySelector('p.italic.py-6')) feed.innerHTML = '';
+        const isUser = role === 'user';
+        const row = document.createElement('div');
+        row.className = `flex ${isUser ? 'justify-end' : 'justify-start'}`;
+        row.innerHTML = `<div class="max-w-[85%] px-3.5 py-2 rounded-2xl ${isUser ? 'bg-blue-600 text-white rounded-br-md' : 'studio-subtle text-main rounded-bl-md'}">
+             <span class="block text-[10px] font-bold uppercase tracking-wider ${isUser ? 'text-white/70' : 'text-dim'} mb-0.5">${isUser ? 'Daniel' : escapeHtml(getSelectedVoice().name)}</span>
+             <span class="rt-text"></span></div>`;
+        row.querySelector('.rt-text').textContent = text;
+        feed.appendChild(row);
+        feed.scrollTop = feed.scrollHeight;
+        return row;
+      }
+      function appendTranscript(role, chunk) {
+        const key = role === 'user' ? 'curUser' : 'curTutor';
+        if (role === 'user' && rt.curTutor) rt.curTutor = null;
+        if (role === 'tutor' && rt.curUser) rt.curUser = null;
+        if (!rt[key]) {
+          const entry = { role, text: '', interrupted: false };
+          rt.transcript.push(entry);
+          rt[key] = { entry, row: captionRow(role, '') };
+        }
+        rt[key].entry.text += chunk;
+        const span = rt[key].row && rt[key].row.querySelector('.rt-text');
+        if (span) span.textContent = rt[key].entry.text.trim();
+        const feed = document.getElementById('live-transcript-feed');
+        if (feed) feed.scrollTop = feed.scrollHeight;
+      }
+
+      // ---------- playback (24 kHz PCM from the model) ----------
+      async function setupOutput() {
+        rt.outCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+        rt.outGain = rt.outCtx.createGain();
+        // Routing through an <audio> element lets the browser's echo cancellation
+        // "see" the tutor's voice, so the mic does not hear the tutor as you.
+        try {
+          const dest = rt.outCtx.createMediaStreamDestination();
+          rt.outGain.connect(dest);
+          rt.outEl = new Audio();
+          rt.outEl.srcObject = dest.stream;
+          await rt.outEl.play();
+        } catch (e) {
+          rt.outEl = null;
+          try { rt.outGain.disconnect(); } catch (_) {}
+          rt.outGain.connect(rt.outCtx.destination);
+        }
+        if (rt.outCtx.state === 'suspended') await rt.outCtx.resume();
+        rt.nextPlayTime = 0;
+      }
+      function playChunk(b64) {
+        if (!rt.outCtx) return;
+        const data = base64ToFloat32(b64);
+        if (!data.length) return;
+        const buf = rt.outCtx.createBuffer(1, data.length, 24000);
+        buf.copyToChannel(data, 0);
+        const src = rt.outCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(rt.outGain);
+        const now = rt.outCtx.currentTime;
+        const start = Math.max(now + 0.03, rt.nextPlayTime);
+        src.start(start);
+        rt.nextPlayTime = start + buf.duration;
+        rt.speakingUntil = rt.nextPlayTime;
+        const item = { src, start, dur: buf.duration };
+        rt.sources.push(item);
+        src.onended = () => {
+          rt.sources = rt.sources.filter(s => s !== item);
+          rt.tutorSpeechSec += item.dur;
+          if (!rt.sources.length && rt.active) setLiveStatus(rt.muted ? 'muted' : 'listening');
+        };
+        setLiveStatus('speaking');
+      }
+      function stopPlayback() {
+        const now = rt.outCtx ? rt.outCtx.currentTime : 0;
+        rt.sources.forEach(s => {
+          s.src.onended = null;
+          const played = Math.max(0, Math.min(s.dur, now - s.start));
+          rt.tutorSpeechSec += played;
+          try { s.src.stop(); } catch (e) {}
+        });
+        rt.sources = [];
+        rt.nextPlayTime = 0;
+        rt.speakingUntil = 0;
+      }
+
+      // ---------- microphone (16 kHz PCM to the model) ----------
+      async function setupMic() {
+        rt.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+        });
+        rt.micCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const srcNode = rt.micCtx.createMediaStreamSource(rt.micStream);
+        const onChunk = (pcm, rms) => {
+          if (!rt.ws || rt.ws.readyState !== 1 || !rt.setupDone) return;
+          let payload = pcm;
+          if (rt.muted) payload = new Int16Array(pcm.byteLength / 2).buffer; // silence keeps the call alive
+          else if (rms > 0.02 && !rt.sources.length) rt.userSpeechMs += 100; // rough talk-time from mic volume (tutor silent)
+          rt.ws.send(JSON.stringify({ realtimeInput: { audio: { data: abToBase64(payload), mimeType: 'audio/pcm;rate=16000' } } }));
+          liveOrbEnergy = rt.sources.length ? 1 : Math.min(1, 0.35 + rms * 6);
+        };
+        let workletOk = false;
+        if (rt.micCtx.audioWorklet) {
+          try {
+            const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+            await rt.micCtx.audioWorklet.addModule(url);
+            rt.micNode = new AudioWorkletNode(rt.micCtx, 'mic-capture');
+            rt.micNode.port.onmessage = (ev) => onChunk(ev.data.pcm, ev.data.rms);
+            srcNode.connect(rt.micNode);
+            workletOk = true;
+          } catch (e) { console.warn('AudioWorklet unavailable, using ScriptProcessor', e); }
+        }
+        if (!workletOk) {
+          // Older browsers: ScriptProcessor fallback with the same downsampling.
+          const proc = rt.micCtx.createScriptProcessor(4096, 1, 1);
+          const ratio = rt.micCtx.sampleRate / 16000; let acc = 0, sum = 0, n = 0, buf = [];
+          proc.onaudioprocess = (e) => {
+            const ch = e.inputBuffer.getChannelData(0);
+            for (let i = 0; i < ch.length; i++) { sum += ch[i]; n++; acc++; if (acc >= ratio) { acc -= ratio; buf.push(sum / n); sum = 0; n = 0; } }
+            while (buf.length >= 1600) {
+              const part = buf.splice(0, 1600); const out = new Int16Array(1600); let sq = 0;
+              part.forEach((s, i) => { s = Math.max(-1, Math.min(1, s)); out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF; sq += s * s; });
+              onChunk(out.buffer, Math.sqrt(sq / 1600));
+            }
+          };
+          srcNode.connect(proc); proc.connect(rt.micCtx.destination);
+          rt.micNode = proc;
+        }
+        if (rt.micCtx.state === 'suspended') await rt.micCtx.resume();
+      }
+
+      // ---------- WebSocket session ----------
+      function sendText(text) {
+        if (!rt.ws || rt.ws.readyState !== 1 || !rt.setupDone) return false;
+        rt.ws.send(JSON.stringify({ realtimeInput: { text } }));
+        return true;
+      }
+
+      function openSocket(key, isResume) {
+        return new Promise((resolve, reject) => {
+          const url = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(key);
+          const ws = new WebSocket(url);
+          rt.ws = ws; rt.setupDone = false;
+          let settled = false;
+          const fail = (err) => { if (!settled) { settled = true; reject(err); } };
+          ws.onopen = () => {
+            const setup = {
+              model: rt.model,
+              generationConfig: {
+                responseModalities: ['AUDIO'],
+                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: getSelectedVoice().id } } }
+              },
+              systemInstruction: { parts: [{ text: buildRealtimePrompt() }] },
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+                  endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+                  prefixPaddingMs: 200,
+                  silenceDurationMs: PAUSES[settings.pause].ms
+                }
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              contextWindowCompression: { slidingWindow: {} },
+              sessionResumption: rt.handle ? { handle: rt.handle } : {}
+            };
+            ws.send(JSON.stringify({ setup }));
+          };
+          ws.onmessage = async (ev) => {
+            let msg;
+            try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : await ev.data.text()); } catch (e) { return; }
+            if (msg.setupComplete) {
+              rt.setupDone = true; rt.reconnects = 0;
+              if (!settled) { settled = true; resolve(); }
+              if (!isResume) sendText('(The call has just started. Greet Daniel in one short, natural sentence in character and start the conversation.)');
+              return;
+            }
+            if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.resumable && msg.sessionResumptionUpdate.newHandle) {
+              rt.handle = msg.sessionResumptionUpdate.newHandle;
+            }
+            if (msg.goAway) { reconnect(true); return; }
+            const sc = msg.serverContent;
+            if (!sc) return;
+            if (sc.interrupted) {
+              stopPlayback();
+              if (rt.curTutor) { rt.curTutor.entry.interrupted = true; const s = rt.curTutor.row && rt.curTutor.row.querySelector('.rt-text'); if (s) s.textContent = rt.curTutor.entry.text.trim() + ' …'; }
+              rt.curTutor = null;
+              setLiveStatus('listening');
+            }
+            if (sc.inputTranscription && sc.inputTranscription.text) appendTranscript('user', sc.inputTranscription.text);
+            if (sc.outputTranscription && sc.outputTranscription.text) appendTranscript('tutor', sc.outputTranscription.text);
+            const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
+            parts.forEach(p => { if (p.inlineData && p.inlineData.data && /audio/.test(p.inlineData.mimeType || 'audio')) playChunk(p.inlineData.data); });
+            if (sc.turnComplete) { rt.curTutor = null; rt.curUser = null; }
+          };
+          ws.onerror = () => fail(new Error('socket error'));
+          ws.onclose = (ev) => {
+            if (!settled) { fail(new Error('closed ' + ev.code + ' ' + (ev.reason || ''))); return; }
+            if (rt.ws !== ws) return;
+            if (rt.active && !rt.closingOnPurpose) reconnect(false, ev);
+          };
+        });
+      }
+
+      async function reconnect(planned, ev) {
+        if (!rt.active) return;
+        if (rt.reconnects >= 3) {
+          addLiveCaption('note', t('A conexão caiu e não voltou. Encerrando a chamada.', 'The connection dropped and did not come back. Ending the call.'));
+          stopRealtime(true);
+          return;
+        }
+        rt.reconnects++;
+        const old = rt.ws; rt.ws = null; rt.setupDone = false;
+        try { if (old && old.readyState <= 1) old.close(1000); } catch (e) {}
+        stopPlayback();
+        if (!planned) addLiveCaption('note', t('Conexão instável: reconectando…', 'Unstable connection: reconnecting…'));
+        setLiveStatus('thinking');
+        await new Promise(r => setTimeout(r, planned ? 0 : 800 * rt.reconnects));
+        try {
+          await openSocket(getGeminiKey(), true);
+          setLiveStatus(rt.muted ? 'muted' : 'listening');
+          if (!planned) addLiveCaption('note', t('Reconectado. Pode continuar de onde parou.', 'Reconnected. Carry on where you stopped.'));
+        } catch (e) { reconnect(false); }
+      }
+
+      async function startRealtime() {
+        const key = getGeminiKey();
+        rt.active = true; liveActive = true; rt.muted = false; liveMuted = false;
+        rt.transcript = []; rt.curUser = rt.curTutor = null; rt.handle = null; rt.reconnects = 0; rt.closingOnPurpose = false;
+        rt.userSpeechMs = 0; rt.tutorSpeechSec = 0; rt.startedAt = Date.now();
+        document.getElementById('rt-report-card').classList.add('hidden');
+        clearLiveTranscript();
+        updateLiveControls(); setBadge();
+        setLiveStatus('thinking');
+        addLiveCaption('note', t('Conectando a voz em tempo real… Fale normalmente: pode interromper o tutor quando quiser. Com fone de ouvido funciona melhor.',
+          'Connecting real-time voice… Speak normally and interrupt the tutor whenever you like. Headphones work best.'));
+        try {
+          rt.model = await findLiveModel(key);
+          if (!rt.model) throw new Error('no live model for this key');
+          await setupOutput();
+          await setupMic();
+          await openSocket(key, false);
+        } catch (err) {
+          console.warn('Realtime voice unavailable:', err);
+          const micDenied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+          stopRealtime(false, true);
+          try { localStorage.removeItem(RT_MODEL_CACHE_KEY); } catch (e) {}
+          addLiveCaption('note', micDenied
+            ? t('Sem permissão para o microfone. Libere o microfone no navegador e tente de novo.', 'No microphone permission. Allow the mic in your browser and try again.')
+            : t('A voz em tempo real não conectou (modelo indisponível para a sua chave, limite grátis ou internet). Usando o modo por turnos.',
+                'Real-time voice did not connect (model not available for your key, free limit or connection). Using turn-by-turn mode.'));
+          if (!micDenied) return legacy.toggle();
+          return;
+        }
+        clearInterval(liveTimerInterval);
+        const timerEl = document.getElementById('live-call-timer');
+        liveSeconds = 0;
+        liveTimerInterval = setInterval(() => {
+          liveSeconds++;
+          if (timerEl) timerEl.textContent = `${String(Math.floor(liveSeconds / 60)).padStart(2, '0')}:${String(liveSeconds % 60).padStart(2, '0')}`;
+        }, 1000);
+        recordStudyActivity(); saveState();
+      }
+
+      function stopRealtime(makeReport, silent) {
+        rt.active = false; liveActive = false; rt.closingOnPurpose = true;
+        stopPlayback();
+        const ws = rt.ws; rt.ws = null;
+        try { if (ws && ws.readyState <= 1) ws.close(1000); } catch (e) {}
+        try { rt.micNode && rt.micNode.disconnect(); } catch (e) {}
+        try { rt.micStream && rt.micStream.getTracks().forEach(tr => tr.stop()); } catch (e) {}
+        try { rt.micCtx && rt.micCtx.close(); } catch (e) {}
+        try { rt.outEl && rt.outEl.pause(); } catch (e) {}
+        try { rt.outCtx && rt.outCtx.close(); } catch (e) {}
+        rt.micNode = rt.micStream = rt.micCtx = rt.outCtx = rt.outEl = null;
+        clearInterval(liveTimerInterval); liveTimerInterval = null;
+        setLiveStatus('idle'); updateLiveControls(); setBadge();
+        if (silent) return;
+        const userTurns = rt.transcript.filter(x => x.role === 'user' && x.text.trim()).length;
+        if (userTurns) playChime('complete');
+        if (makeReport) generateReport();
+      }
+
+      // ---------- post-session report ----------
+      async function geminiJSON(prompt) {
+        const key = getGeminiKey();
+        let lastErr;
+        for (const model of GEMINI_TEXT_MODELS) {
+          try {
+            const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+              body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, responseMimeType: 'application/json' } })
+            });
+            if (!r.ok) { lastErr = new Error('HTTP ' + r.status); continue; }
+            const data = await r.json();
+            const txt = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+            return JSON.parse(txt.replace(/^```json|```$/g, '').trim());
+          } catch (e) { lastErr = e; }
+        }
+        throw lastErr || new Error('report failed');
+      }
+
+      const fmtMin = (sec) => { sec = Math.round(sec); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; };
+
+      async function generateReport() {
+        const card = document.getElementById('rt-report-card');
+        const lines = rt.transcript.filter(x => x.text.trim()).map(x => `${x.role === 'user' ? 'DANIEL' : 'TUTOR'}: ${x.text.trim()}${x.interrupted ? ' [tutor was interrupted]' : ''}`);
+        const userWords = rt.transcript.filter(x => x.role === 'user').map(x => x.text).join(' ').match(/[A-Za-z']+/g) || [];
+        const stats = { userSec: rt.userSpeechMs / 1000, tutorSec: rt.tutorSpeechSec, totalSec: (Date.now() - rt.startedAt) / 1000, userWords: userWords.length };
+        card.classList.remove('hidden');
+        if (userWords.length < 15) {
+          card.innerHTML = reportHeader(stats) + `<p class="text-xs text-sub">${t('Você falou pouco nesta sessão para uma análise confiável. Converse alguns minutos para receber correções e estimativa de nível.', 'Not enough speech this session for a reliable analysis. Talk for a few minutes to get corrections and a level estimate.')}</p>`;
+          return;
+        }
+        card.innerHTML = reportHeader(stats) + `<p class="text-xs text-dim italic">${t('Analisando a conversa…', 'Analysing the conversation…')}</p>`;
+        const prev = memory.sessions.slice(-1)[0];
+        const prompt = `You are an expert English teacher and CEFR assessor. Analyse this voice-call transcript between a Brazilian learner (Daniel, native Portuguese) and an AI tutor.
+The learner's lines come from automatic speech recognition, so obvious recognition glitches are NOT his mistakes: only flag errors you are confident he really made. Never flag a correct sentence just because a fancier version exists (you may list it as "style"). Do not judge pronunciation: you only have text.
+Correction mode used: ${settings.mode}. Previous session level estimate: ${prev ? prev.cefr : 'none'}.
+Return ONLY JSON with this shape:
+{"cefr_production":"A1|A2|B1|B2|C1|C2","cefr_comprehension":"A1..C2 or unknown","confidence":"low|medium|high","evidence_pt":"why, in 1 sentence of Portuguese, mentioning how much evidence there was",
+"summary_en":"1 sentence in English about what was talked about (for the tutor's memory)",
+"strengths_pt":["..."],"difficulties_pt":["..."],
+"errors":[{"type":"grammar|vocabulary|literal_translation|unnatural|comprehension|fluency|style","original":"his words","corrected":"minimal correction","natural":"how a native would say it","advanced":"optional more advanced version or empty","explanation_pt":"short simple explanation in Portuguese","example":"one extra English example sentence","pattern":"short English label of the underlying pattern, e.g. 'present perfect vs past simple'"}],
+"new_words":["useful words or expressions he used or learned"],"interests":["topics he showed interest in"],
+"recommendations_pt":["2-3 concrete suggestions for next session"]}
+Keep at most 8 errors, most important first.
+TRANSCRIPT:
+${lines.join('\n')}`;
+        let rep;
+        try { rep = await geminiJSON(prompt); }
+        catch (e) {
+          card.innerHTML = reportHeader(stats) + `<p class="text-xs text-rose-500">${t('Não consegui gerar o relatório agora (limite grátis ou internet). A conversa está nas legendas acima.', 'Could not create the report now (free limit or connection). The conversation is in the captions above.')}</p>`;
+          return;
+        }
+        rememberSession(rep);
+        renderReport(rep, stats, prev);
+      }
+
+      function reportHeader(s) {
+        const box = (label, val, note) => `<div class="studio-subtle rounded-2xl p-3"><span class="block text-[10px] font-bold uppercase tracking-wider text-dim">${label}</span><span class="block text-lg font-extrabold text-main">${val}</span>${note ? `<span class="block text-[10px] text-dim">${note}</span>` : ''}</div>`;
+        return `<div class="flex items-center justify-between"><h3 class="text-sm font-bold text-main">${t('Relatório da conversa', 'Conversation report')}</h3><button onclick="document.getElementById('rt-report-card').classList.add('hidden')" class="text-[11px] font-semibold text-dim hover:text-main">${t('Fechar', 'Close')}</button></div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+            ${box(t('Duração', 'Length'), fmtMin(s.totalSec))}
+            ${box(t('Você falou', 'You spoke'), fmtMin(s.userSec), t('estimado pelo microfone', 'estimated from mic'))}
+            ${box(t('Tutor falou', 'Tutor spoke'), fmtMin(s.tutorSec))}
+            ${box(t('Palavras suas', 'Your words'), s.userWords)}
+          </div>`;
+      }
+
+      const ERR_LABEL = {
+        grammar: ['Gramática', 'Grammar'], vocabulary: ['Vocabulário', 'Vocabulary'], literal_translation: ['Tradução literal', 'Literal translation'],
+        unnatural: ['Pouco natural', 'Unnatural'], comprehension: ['Compreensão', 'Comprehension'], fluency: ['Fluência', 'Fluency'], style: ['Alternativa de estilo', 'Style option']
+      };
+      let lastReportErrors = [];
+
+      function renderReport(rep, stats, prev) {
+        const card = document.getElementById('rt-report-card');
+        const esc = (x) => escapeHtml(String(x || ''));
+        const list = (arr) => (arr || []).length ? `<ul class="list-disc pl-5 space-y-0.5">${arr.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+        const levelOrder = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+        let evo = '';
+        if (prev && prev.cefr && rep.cefr_production) {
+          const d = levelOrder.indexOf(rep.cefr_production) - levelOrder.indexOf(prev.cefr);
+          evo = d > 0 ? t('↑ acima da sessão anterior', '↑ above last session') : d < 0 ? t('↓ abaixo da sessão anterior (pode ser o assunto)', '↓ below last session (could be the topic)') : t('= igual à sessão anterior', '= same as last session');
+        }
+        lastReportErrors = rep.errors || [];
+        const errs = lastReportErrors.map((e, i) => {
+          const lab = ERR_LABEL[e.type] || ERR_LABEL.grammar;
+          return `<div class="studio-subtle rounded-2xl p-3 space-y-1">
+            <span class="text-[10px] font-bold uppercase tracking-wider ${e.type === 'style' ? 'text-emerald-600' : 'text-amber-600'}">${t(lab[0], lab[1])}</span>
+            <p class="text-xs text-dim line-through">${esc(e.original)}</p>
+            <p class="text-xs text-main">✔️ ${esc(e.corrected)}</p>
+            ${e.natural ? `<p class="text-xs text-main">🗣️ <b>${esc(e.natural)}</b></p>` : ''}
+            ${e.advanced ? `<p class="text-xs text-sub">🚀 ${esc(e.advanced)}</p>` : ''}
+            <p class="text-xs text-sub">${esc(e.explanation_pt)}</p>
+            ${e.example ? `<p class="text-xs text-sub italic">${t('Exemplo', 'Example')}: ${esc(e.example)}</p>` : ''}
+            <div class="flex flex-wrap gap-1.5 pt-1">
+              <button onclick="rtSpeakReport(${i})" class="px-2.5 py-1 rounded-full studio-card text-[11px] font-bold text-blue-600 dark:text-blue-400">▶ ${t('Ouvir', 'Listen')}</button>
+              <button onclick="rtPracticeReport(${i})" class="px-2.5 py-1 rounded-full studio-card text-[11px] font-bold text-blue-600 dark:text-blue-400">🎙️ ${t('Praticar', 'Practise')}</button>
+              <button id="rt-add-${i}" onclick="rtAddToReview(${i})" class="px-2.5 py-1 rounded-full studio-card text-[11px] font-bold text-blue-600 dark:text-blue-400">＋ ${t('Revisão espaçada', 'Spaced review')}</button>
+            </div></div>`;
+        }).join('');
+        card.innerHTML = reportHeader(stats) + `
+          <div class="grid grid-cols-2 gap-2 text-center">
+            <div class="studio-subtle rounded-2xl p-3"><span class="block text-[10px] font-bold uppercase tracking-wider text-dim">${t('Fala (estimativa)', 'Speaking (estimate)')}</span><span class="block text-lg font-extrabold text-main">${esc(rep.cefr_production || '—')}</span><span class="block text-[10px] text-dim">${t('confiança', 'confidence')}: ${esc(rep.confidence || '—')} ${evo ? '• ' + evo : ''}</span></div>
+            <div class="studio-subtle rounded-2xl p-3"><span class="block text-[10px] font-bold uppercase tracking-wider text-dim">${t('Compreensão (estimativa)', 'Listening (estimate)')}</span><span class="block text-lg font-extrabold text-main">${esc(rep.cefr_comprehension || '—')}</span></div>
+          </div>
+          <p class="text-[11px] text-dim">${esc(rep.evidence_pt)} ${t('Nível é estimativa pedagógica a partir da transcrição; pronúncia não é avaliada.', 'Level is a teaching estimate from the transcript; pronunciation is not scored.')}</p>
+          <div class="grid sm:grid-cols-2 gap-3 text-xs text-sub">
+            <div><b class="text-main">${t('Pontos fortes', 'Strengths')}</b>${list(rep.strengths_pt)}</div>
+            <div><b class="text-main">${t('Dificuldades', 'Difficulties')}</b>${list(rep.difficulties_pt)}</div>
+          </div>
+          ${errs ? `<div class="space-y-2"><b class="text-xs text-main">${t('Correções', 'Corrections')}</b>${errs}</div>` : `<p class="text-xs text-sub">${t('Nenhum erro relevante encontrado.', 'No relevant mistakes found.')}</p>`}
+          ${(rep.new_words || []).length ? `<p class="text-xs text-sub"><b class="text-main">${t('Palavras e expressões', 'Words and expressions')}:</b> ${(rep.new_words || []).map(esc).join(', ')}</p>` : ''}
+          <div class="text-xs text-sub"><b class="text-main">${t('Para a próxima sessão', 'For next session')}</b>${list(rep.recommendations_pt)}</div>`;
+      }
+
+      function rememberSession(rep) {
+        if (!memory.enabled) return;
+        const today = formatDateKey(new Date());
+        memory.sessions.push({ date: today, summary: String(rep.summary_en || '').slice(0, 200), cefr: rep.cefr_production || null, confidence: rep.confidence || null });
+        memory.sessions = memory.sessions.slice(-20);
+        if (rep.cefr_production && rep.confidence !== 'low') memory.lastLevel = rep.cefr_production;
+        (rep.errors || []).filter(e => e.type !== 'style' && e.pattern).forEach(e => {
+          const label = String(e.pattern).toLowerCase().slice(0, 80);
+          const ex = memory.patterns.find(p => p.label === label);
+          if (ex) { ex.count++; ex.last = today; } else memory.patterns.push({ label, count: 1, last: today });
+        });
+        memory.patterns = memory.patterns.sort((a, b) => b.count - a.count).slice(0, 30);
+        const uniq = (arr) => Array.from(new Set(arr.map(x => String(x).toLowerCase().trim()).filter(Boolean)));
+        memory.interests = uniq([...memory.interests, ...(rep.interests || [])]).slice(-20);
+        memory.words = uniq([...memory.words, ...(rep.new_words || [])]).slice(-60);
+        saveMemory(); renderMemoryCard();
+      }
+
+      window.rtSpeakReport = (i) => { const e = lastReportErrors[i]; if (e) speakText(e.natural || e.corrected); };
+      window.rtPracticeReport = (i) => {
+        const e = lastReportErrors[i]; if (!e) return;
+        showToast(t('Ouça e repita em voz alta. Depois crie uma frase sua com a mesma estrutura.', 'Listen and repeat aloud. Then make your own sentence with the same structure.'), 'info');
+        speakText(e.natural || e.corrected);
+      };
+      window.rtAddToReview = (i) => {
+        const e = lastReportErrors[i]; if (!e) return;
+        appState.customVocab.unshift({ id: Date.now() + i, topic: 'Live corrections', word: e.corrected || e.natural, collocation: e.natural || e.corrected, sentence: e.example || e.natural || '', isCustom: true });
+        saveState();
+        try { renderVocabView(); } catch (err) {}
+        const b = document.getElementById('rt-add-' + i); if (b) { b.disabled = true; b.textContent = t('✓ Na revisão', '✓ In review'); }
+        showToast(t('Adicionado aos flashcards com revisão espaçada.', 'Added to your spaced-repetition flashcards.'), 'success');
+      };
+
+      // ---------- memory card ----------
+      function renderMemoryCard() {
+        const el = document.getElementById('rt-memory-card');
+        if (!el) return;
+        const pats = memory.patterns.slice(0, 5).map(p => `${escapeHtml(p.label)} (${p.count}×)`).join(', ');
+        el.innerHTML = `<div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-main">${t('Memória do tutor', 'Tutor memory')}</h3>
+            <label class="flex items-center gap-1.5 text-[11px] font-semibold text-sub cursor-pointer"><input type="checkbox" ${memory.enabled ? 'checked' : ''} onchange="rtToggleMemory(this.checked)"> ${t('Usar memória', 'Use memory')}</label>
+          </div>
+          <p class="text-[11px] text-dim leading-relaxed">${t('Fica salva só neste aparelho. O tutor usa para retomar assuntos, reciclar seus erros e ajustar o nível. Nada é inventado: só entra o que saiu dos relatórios.', 'Stored only on this device. The tutor uses it to pick topics back up, recycle your mistakes and adjust the level. Only what came from reports is kept.')}</p>
+          <div class="text-xs text-sub space-y-1">
+            <p><b class="text-main">${t('Sessões', 'Sessions')}:</b> ${memory.sessions.length} ${memory.lastLevel ? `• <b class="text-main">${t('nível estimado', 'estimated level')}:</b> ${memory.lastLevel}` : ''}</p>
+            ${pats ? `<p><b class="text-main">${t('Erros que se repetem', 'Recurring mistakes')}:</b> ${pats}</p>` : ''}
+            ${memory.interests.length ? `<p><b class="text-main">${t('Interesses', 'Interests')}:</b> ${escapeHtml(memory.interests.slice(-8).join(', '))}</p>` : ''}
+          </div>
+          <button onclick="rtClearMemory()" class="text-[11px] font-semibold text-dim hover:text-rose-500 transition">${t('Apagar memória', 'Erase memory')}</button>`;
+      }
+      window.rtToggleMemory = (on) => { memory.enabled = !!on; saveMemory(); renderMemoryCard(); };
+      window.rtClearMemory = () => {
+        if (!confirm(t('Apagar toda a memória do tutor neste aparelho? Não dá para desfazer.', 'Erase all tutor memory on this device? This cannot be undone.'))) return;
+        memory = Object.assign(loadMemory(), { sessions: [], patterns: [], interests: [], words: [], lastLevel: null });
+        saveMemory(); renderMemoryCard();
+      };
+
+      // ---------- settings card ----------
+      function renderSettingsCard() {
+        const fill = (id, entries, val) => {
+          const s = document.getElementById(id); if (!s) return;
+          s.innerHTML = entries.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+          s.value = val;
+        };
+        fill('rt-level', LEVELS.map(l => [l, l === 'auto' ? t(`Automático (${effectiveLevel()})`, `Automatic (${effectiveLevel()})`) : l]), settings.level);
+        fill('rt-mode', Object.entries(MODES).map(([k, m]) => [k, t(m.pt, m.en)]), settings.mode);
+        fill('rt-pause', Object.entries(PAUSES).map(([k, m]) => [k, t(m.pt, m.en)]), settings.pause);
+        fill('rt-pace', Object.entries(PACES).map(([k, m]) => [k, t(m.pt, m.en)]), settings.pace);
+        const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+        set('rt-settings-title', t('Ajustes da conversa', 'Conversation settings'));
+        set('rt-lbl-level', t('Seu nível (CEFR)', 'Your level (CEFR)'));
+        set('rt-lbl-mode', t('Modo de correção', 'Correction mode'));
+        set('rt-lbl-pause', t('Tempo para pensar antes do tutor responder', 'Thinking time before the tutor answers'));
+        set('rt-lbl-pace', t('Ritmo da fala do tutor', 'Tutor speaking pace'));
+        set('rt-mode-help', t(MODES[settings.mode].helpPt, MODES[settings.mode].helpEn) + (rt.active ? t(' (vale a partir da próxima chamada)', ' (applies from the next call)') : ''));
+        const v = getSelectedVoice();
+        set('rt-character-line', t('Personagem: ', 'Character: ') + (CHARACTERS[v.id] || v.name) + t(' Troque a voz ao lado para mudar de personagem.', ' Pick another voice to change character.'));
+        set('rt-btn-hint', t('💡 Me dê uma dica', '💡 Give me a hint'));
+        set('rt-btn-howsay', t('🗣️ Como falo isso?', '🗣️ How do I say this?'));
+        set('rt-btn-repeat', t('🔁 Repita', '🔁 Repeat'));
+        set('rt-btn-wait', t('✋ Espere, estou pensando', '✋ Wait, I am thinking'));
+        setBadge();
+      }
+      window.rtSetSetting = (k, v) => {
+        settings[k] = v; saveSettings(); renderSettingsCard();
+        if (rt.active && k === 'pace') sendText('(Daniel changed a setting: ' + PACES[v].prompt + ' Keep that for the rest of the call. Do not comment, just continue.)');
+        if (rt.active && (k === 'mode' || k === 'level')) sendText(`(Daniel changed a setting: from now on ${k === 'mode' ? 'use correction mode ' + v.toUpperCase() : 'treat his level as ' + effectiveLevel()}. Do not comment, just continue.)`);
+        if (rt.active && k === 'pause') addLiveCaption('note', t('O tempo para pensar muda na próxima chamada.', 'Thinking time changes on the next call.'));
+      };
+
+      window.rtQuickHelp = (kind) => {
+        const msgs = {
+          hint: '(Daniel pressed "Give me a hint": give the next level of help for what he is trying to say, then wait.)',
+          howsay: '(Daniel pressed "How do I say this in English?": help him say what he was trying to express, naturally, then let him repeat it.)',
+          repeat: '(Daniel pressed "Repeat": repeat your last sentence exactly, a bit slower.)',
+          wait: '(Daniel pressed "Wait, I am thinking": say only "Sure, take your time." and stay silent until he speaks.)'
+        };
+        if (rt.active) { stopPlayback(); sendText(msgs[kind]); return; }
+        if (liveActive) return legacy.nudge(msgs[kind].replace(/^\(|\)$/g, ''));
+        showToast(t('Comece a conversa primeiro.', 'Start the conversation first.'), 'info');
+      };
+
+      // ---------- wire into the existing Live tab (legacy engine kept as fallback) ----------
+      const legacy = { toggle: toggleLiveSession, mute: toggleLiveMute, nudge: sendLiveNudge, text: sendLiveTextMessage, end: endLiveSession };
+      const realtimeCapable = () => !!(window.WebSocket && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && (window.AudioContext || window.webkitAudioContext));
+
+      window.toggleLiveSession = async function () {
+        if (rt.active) return stopRealtime(true);
+        if (liveActive) return legacy.toggle();
+        if (getGeminiKey() && realtimeCapable()) return startRealtime();
+        return legacy.toggle();
+      };
+      window.endLiveSession = function () { if (rt.active) return stopRealtime(true); return legacy.end(); };
+      window.toggleLiveMute = function () {
+        if (!rt.active) return legacy.mute();
+        rt.muted = !rt.muted; liveMuted = rt.muted;
+        updateLiveControls(); setLiveStatus(rt.muted ? 'muted' : 'listening');
+      };
+      window.sendLiveNudge = function (prompt) {
+        if (!rt.active) return legacy.nudge(prompt);
+        stopPlayback();
+        if (/slower/i.test(prompt)) { settings.pace = 'slow'; saveSettings(); renderSettingsCard(); }
+        sendText('(Request from Daniel: ' + prompt + ')');
+      };
+      window.sendLiveTextMessage = function (event) {
+        if (!rt.active) return legacy.text(event);
+        event.preventDefault();
+        const input = document.getElementById('live-text-input');
+        const text = input ? input.value.trim() : '';
+        if (!text) return;
+        input.value = '';
+        stopPlayback();
+        if (rt.curTutor) rt.curTutor = null;
+        appendTranscript('user', text); rt.curUser = null;
+        sendText(text);
+      };
+      // Re-render our cards whenever the app refreshes (language/voice change).
+      const origRenderVoiceCast = renderVoiceCastUI;
+      window.renderVoiceCastUI = function () { origRenderVoiceCast(); renderSettingsCard(); };
+      const origRenderKey = renderGeminiKeyUI;
+      window.renderGeminiKeyUI = function () { origRenderKey(); setBadge(); };
+      const origApplyTr = applyTranslations;
+      window.applyTranslations = function () { origApplyTr(); renderSettingsCard(); renderMemoryCard(); };
+      window.addEventListener('beforeunload', () => { if (rt.active) stopRealtime(false, true); });
+
+      // Expose for tests / debugging
+      window.__rt = { rt, buildRealtimePrompt, get settings() { return settings; }, get memory() { return memory; }, renderReport, rememberSession };
+
+      const init = () => { renderSettingsCard(); renderMemoryCard(); };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+    })();
   </script>
 </body>
 </html>
